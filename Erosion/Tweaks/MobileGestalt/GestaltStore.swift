@@ -22,6 +22,7 @@ enum MGMsg {
     static let mgReset = "Resetting MobileGestalt involves deleting the original cache. This'll help you remove tweaks that aren't reverting, but there is a rare chance that your device will get softbricked."
     
     // info
+    static let iPadApps = "Reports support for iPhone and iPad apps without enabling iPadOS UI. App Store availability and app compatibility are not guaranteed. Turn this off to restore the saved original device families."
     static let intInstall = "This will enable some internal features that were meant for Apple Internal use but were left in production iOS. This tweak may break some device functionality, including installing system apps from the App Store."
     static let intBuild = "This toggle primarily adds internal storage info in the Settings application. This tweak may cause issues, especially on iPadOS."
     static let spoofUseless = "Spoofing your device model may break Face ID as well as other features. This tweak won't be of any value to you as your device already supports Apple Intelligence."
@@ -75,6 +76,7 @@ enum MGKey {
     
     // ipados
     static let stageMgr = "qeaj75wk3HF4DwQ8qbIi7g" // DeviceSupportsEnhancedMultitasking
+    static let supportedDeviceFamilies = "9MZ5AdH43csAUajl/dU+IQ" // SupportedDeviceFamilies
     
     // lookup
     static let deviceClass = "+3Uf0Pm5F8Xy7Onyvko0vA" // DeviceClass
@@ -132,6 +134,31 @@ final class GestaltStore: ObservableObject {
         })
     }
     
+    func mgIPadAppsBinding() -> Binding<Bool> {
+        let key = MGKey.supportedDeviceFamilies
+
+        return Binding(get: {
+            let families = self.cacheExtra[key] as? [Int] ?? []
+            return families.contains(1) && families.contains(2)
+        }, set: { enabled in
+            guard let original = NSDictionary(contentsOf: MGURL.savedGestaltURL),
+                  let originalCacheExtra = original["CacheExtra"] as? NSDictionary,
+                  let currentCacheExtra = self.mgCurrentDict["CacheExtra"] as? NSMutableDictionary else {
+                Alertinator.shared.alert(title: "Failed to change iPad app support!", body: "The original or current MobileGestalt cache is unavailable.")
+                return
+            }
+
+            self.objectWillChange.send()
+            if enabled {
+                currentCacheExtra[key] = [1, 2]
+            } else if let originalValue = originalCacheExtra[key] {
+                currentCacheExtra[key] = originalValue
+            } else {
+                currentCacheExtra.removeObject(forKey: key)
+            }
+        })
+    }
+
     func mgTrollPadBinding() -> Binding<Bool> {
         return Binding(get: {
             if let value = self.cacheExtra[MGKey.ipadosCacheEx.first!] as? Int? {
