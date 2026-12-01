@@ -31,8 +31,7 @@ struct GestaltView: View {
     @AppStorage("mgCustKeyArray") var customKeys: [MGCustomKey] = []
     @State private var mgProductType = ""
     
-    @State private var showDisplayDiagnostics = false
-    @State private var displayDiagnostics = ""
+    @State private var hasLoadedGestalt = false
     @State private var showInfoSheet = false
     @State private var idiotButtonTimerComplete = false
     
@@ -206,14 +205,33 @@ struct GestaltView: View {
 
                 if ogMachineName.hasPrefix("iPhone") || machineName().hasPrefix("iPhone") || mgOverrideGates {
                     Section {
+                        LabeledContent("Original (saved backup)", value: subtypeLabel(mgOgSubtype))
+                        LabeledContent("Loaded subtype", value: subtypeLabel(loadedDisplaySubtype))
+                        LabeledContent("Selected subtype", value: subtypeLabel(mgSubtype))
+
                         Button("Use Original Display Subtype (Experimental)") {
                             mgSubtype = mgOgSubtype
                         }
                         .disabled(mgOgSubtype <= 0 || mgSubtype == mgOgSubtype)
 
-                        Button("Display Diagnostics") {
-                            displayDiagnostics = makeDisplayDiagnostics()
-                            showDisplayDiagnostics = true
+                        if mgOgSubtype <= 0 {
+                            Text("Unavailable: the saved backup has no valid artwork subtype.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else if mgSubtype == mgOgSubtype {
+                            Text("Already selected: the original subtype is currently selected. This button would not change anything.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Selects the saved subtype. Tap Apply to write the change.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        NavigationLink {
+                            DisplayDiagnosticsPage(makeReport: { makeDisplayDiagnostics() })
+                        } label: {
+                            Label("Display Diagnostics", systemImage: "list.bullet.rectangle")
                         }
                     } header: {
                         HeaderLabel("iPadOS Display", symbol: "rectangle.expand.vertical")
@@ -310,30 +328,6 @@ struct GestaltView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showDisplayDiagnostics) {
-                NavigationStack {
-                    ScrollView {
-                        Text(displayDiagnostics)
-                            .font(.system(.footnote, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                    }
-                    .navigationTitle("Display Diagnostics")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Done") { showDisplayDiagnostics = false }
-                        }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Copy") { UIPasteboard.general.string = displayDiagnostics }
-                        }
-                        ToolbarItem(placement: .bottomBar) {
-                            Button("Refresh") { displayDiagnostics = makeDisplayDiagnostics() }
-                        }
-                    }
-                }
-            }
             .sheet(isPresented: $showInfoSheet) {
                 NavigationStack {
                     VStack {
@@ -372,7 +366,10 @@ struct GestaltView: View {
                 }
             }
             .onAppear {
+                // Returning from diagnostics must not discard unapplied edits.
+                guard !hasLoadedGestalt else { return }
                 store.mgCurrentDict = mgLoadData()
+                hasLoadedGestalt = store.mgCurrentDict.count > 0
                 let isWritable = fm.isWritableFile(atPath: MGURL.fsGestaltURL.path)
                 if !isWritable {
                     let res = wq.grantAccess(path: MGURL.fsGestaltURL.deletingLastPathComponent().path)
@@ -384,12 +381,24 @@ struct GestaltView: View {
         }
     }
     
+    private var loadedDisplaySubtype: Int {
+        let artwork = store.cacheExtra[MGKey.artwork] as? NSDictionary
+        return artwork?["ArtworkDeviceSubType"] as? Int ?? 0
+    }
+
+    private func subtypeLabel(_ value: Int) -> String {
+        value > 0 ? String(value) : "Unavailable"
+    }
+
     @MainActor
     private func makeDisplayDiagnostics() -> String {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive }
             ?? scenes.first { $0.activationState == .foregroundInactive }
+            ?? scenes.first { $0.windows.contains(where: { $0.isKeyWindow }) }
+            ?? scenes.first
         let window = scene?.windows.first { $0.isKeyWindow }
+            ?? scene?.windows.first
         let cache = store.cacheExtra
         let artwork = cache[MGKey.artwork] as? NSDictionary
 
@@ -416,6 +425,34 @@ struct GestaltView: View {
             "Loaded SupportedDeviceFamilies: \(describe(cache[MGKey.supportedDeviceFamilies]))",
             "Loaded enhanced multitasking: \(describe(cache[MGKey.stageMgr]))"
         ]
+
+        func appendCacheReport(_ url: URL, title: String) {
+            lines.append("")
+            lines.append(title)
+            do {
+                let data = try Data(contentsOf: url)
+                let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+                guard let root = plist as? NSDictionary,
+                      let extra = root["CacheExtra"] as? NSDictionary else {
+                    lines.append("CacheExtra unavailable")
+                    return
+                }
+                let traits = extra[MGKey.artwork] as? NSDictionary
+                lines.append("Artwork subtype: \(describe(traits?["ArtworkDeviceSubType"]))")
+                lines.append("Device families: \(describe(extra[MGKey.supportedDeviceFamilies]))")
+                lines.append("Enhanced multitasking: \(describe(extra[MGKey.stageMgr]))")
+                lines.append("iPad capability: \(describe(extra[MGKey.ipadosCacheEx[0]]))")
+                lines.append("Device class: \(describe(extra[MGKey.deviceClass]))")
+                lines.append("CacheData bytes: \((root["CacheData"] as? Data)?.count ?? 0)")
+            } catch {
+                lines.append("Read failed: \(error.localizedDescription)")
+            }
+        }
+
+        appendCacheReport(MGURL.savedGestaltURL, title: "Saved backup (disk)")
+        appendCacheReport(MGURL.fsGestaltURL, title: "Current MobileGestalt (disk)")
+        lines.append("")
+        lines.append("UIKit runtime (Erosion's own scene)")
 
         if let scene {
             let screen = scene.screen
@@ -549,6 +586,40 @@ struct GestaltView: View {
             print("(mg) failed to revert mobilegestalt: \(error.localizedDescription)")
             Alertinator.shared.alert(title: "Failed to revert MobileGestalt!", body: AppMsg.opFailed)
         }
+    }
+}
+
+@MainActor
+private struct DisplayDiagnosticsPage: View {
+    let makeReport: @MainActor () -> String
+    @State private var report = ""
+
+    var body: some View {
+        ScrollView {
+            Text(report.isEmpty ? "Collecting display diagnostics…" : report)
+                .font(.system(.footnote, design: .monospaced))
+                .foregroundStyle(Color.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+        }
+        .navigationTitle("Display Diagnostics")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { refresh() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Copy") { UIPasteboard.general.string = report }
+                    .disabled(report.isEmpty)
+            }
+            ToolbarItem(placement: .bottomBar) {
+                Button("Refresh") { refresh() }
+            }
+        }
+    }
+
+    private func refresh() {
+        let value = makeReport()
+        report = value.isEmpty ? "No diagnostics returned. Tap Refresh to retry." : value
     }
 }
 
