@@ -8,6 +8,7 @@
 import SwiftUI
 
 import UniformTypeIdentifiers
+import UIKit
 
 struct GestaltView: View {
     @EnvironmentObject private var mgr: ErosionManager
@@ -30,6 +31,8 @@ struct GestaltView: View {
     @AppStorage("mgCustKeyArray") var customKeys: [MGCustomKey] = []
     @State private var mgProductType = ""
     
+    @State private var showDisplayDiagnostics = false
+    @State private var displayDiagnostics = ""
     @State private var showInfoSheet = false
     @State private var idiotButtonTimerComplete = false
     
@@ -200,6 +203,24 @@ struct GestaltView: View {
                 } header: {
                     HeaderLabel("iPadOS", symbol: "ipad")
                 }
+
+                if ogMachineName.hasPrefix("iPhone") || machineName().hasPrefix("iPhone") || mgOverrideGates {
+                    Section {
+                        Button("Use Original Display Subtype (Experimental)") {
+                            mgSubtype = mgOgSubtype
+                        }
+                        .disabled(mgOgSubtype <= 0 || mgSubtype == mgOgSubtype)
+
+                        Button("Display Diagnostics") {
+                            displayDiagnostics = makeDisplayDiagnostics()
+                            showDisplayDiagnostics = true
+                        }
+                    } header: {
+                        HeaderLabel("iPadOS Display", symbol: "rectangle.expand.vertical")
+                    } footer: {
+                        Text("Test the original artwork subtype with iPadOS UI left enabled. Apply and respring to test. This may change the Dock or layout and is not a guaranteed window geometry fix. Diagnostics describe Erosion's own scene, not other apps.")
+                    }
+                }
             }
             .navigationTitle("MobileGestalt")
             .navigationBarTitleDisplayMode(.inline)
@@ -289,6 +310,30 @@ struct GestaltView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showDisplayDiagnostics) {
+                NavigationStack {
+                    ScrollView {
+                        Text(displayDiagnostics)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                    .navigationTitle("Display Diagnostics")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Done") { showDisplayDiagnostics = false }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Copy") { UIPasteboard.general.string = displayDiagnostics }
+                        }
+                        ToolbarItem(placement: .bottomBar) {
+                            Button("Refresh") { displayDiagnostics = makeDisplayDiagnostics() }
+                        }
+                    }
+                }
+            }
             .sheet(isPresented: $showInfoSheet) {
                 NavigationStack {
                     VStack {
@@ -339,6 +384,62 @@ struct GestaltView: View {
         }
     }
     
+    @MainActor
+    private func makeDisplayDiagnostics() -> String {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive }
+        let window = scene?.windows.first { $0.isKeyWindow }
+        let cache = store.cacheExtra
+        let artwork = cache[MGKey.artwork] as? NSDictionary
+
+        func describe(_ value: Any?) -> String {
+            value.map { String(describing: $0) } ?? "Unavailable"
+        }
+
+        func sizeClass(_ value: UIUserInterfaceSizeClass) -> String {
+            switch value {
+            case .compact: return "Compact"
+            case .regular: return "Regular"
+            default: return "Unspecified"
+            }
+        }
+
+        var lines = [
+            "OS: \(UIDevice.current.systemVersion)",
+            "Original model: \(ogMachineName)",
+            "Reported model: \(machineName())",
+            "UIKit idiom: \(UIDevice.current.userInterfaceIdiom.rawValue) (0 = phone, 1 = pad)",
+            "Original artwork subtype: \(mgOgSubtype)",
+            "Selected artwork subtype (pending Apply): \(mgSubtype)",
+            "Loaded artwork subtype: \(describe(artwork?["ArtworkDeviceSubType"]))",
+            "Loaded SupportedDeviceFamilies: \(describe(cache[MGKey.supportedDeviceFamilies]))",
+            "Loaded enhanced multitasking: \(describe(cache[MGKey.stageMgr]))"
+        ]
+
+        if let scene {
+            let screen = scene.screen
+            lines.append("Screen bounds: \(screen.bounds)")
+            lines.append("Screen native bounds: \(screen.nativeBounds)")
+            lines.append("Screen scale: \(screen.scale)")
+            lines.append("Screen native scale: \(screen.nativeScale)")
+            lines.append("Scene coordinate bounds: \(scene.coordinateSpace.bounds)")
+            lines.append("Scene orientation: \(scene.interfaceOrientation.rawValue)")
+            lines.append("Scene horizontal size class: \(sizeClass(scene.traitCollection.horizontalSizeClass))")
+            lines.append("Scene vertical size class: \(sizeClass(scene.traitCollection.verticalSizeClass))")
+        } else {
+            lines.append("No foreground window scene.")
+        }
+
+        if let window {
+            lines.append("Key window frame: \(window.frame)")
+            lines.append("Key window bounds: \(window.bounds)")
+            lines.append("Key window safe area: \(window.safeAreaInsets)")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
     private func mgLoadData() -> NSMutableDictionary {
         do {
             let mgData = try Data(contentsOf: MGURL.fsGestaltURL)
