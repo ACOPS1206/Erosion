@@ -9,6 +9,8 @@ import SwiftUI
 
 import UniformTypeIdentifiers
 import UIKit
+import CoreFoundation
+import Darwin
 
 struct GestaltView: View {
     @EnvironmentObject private var mgr: ErosionManager
@@ -231,7 +233,7 @@ struct GestaltView: View {
                         NavigationLink {
                             DisplayDiagnosticsPage(makeReport: { makeDisplayDiagnostics() })
                         } label: {
-                            Label("Display Diagnostics", systemImage: "list.bullet.rectangle")
+                            Label("Display Analyzer", systemImage: "list.bullet.rectangle")
                         }
                     } header: {
                         HeaderLabel("iPadOS Display", symbol: "rectangle.expand.vertical")
@@ -474,6 +476,8 @@ struct GestaltView: View {
             lines.append("Key window safe area: \(window.safeAreaInsets)")
         }
 
+        lines.append("")
+        lines.append(MGDisplayAnalyzer.report())
         return lines.joined(separator: "\n")
     }
 
@@ -589,6 +593,179 @@ struct GestaltView: View {
     }
 }
 
+// Read-only diagnostics. Never writes the cache or changes runtime answers.
+// Key mappings: https://github.com/PoomSmart/MGKeys/blob/db9cf77fa9d5330070b3dcb73fc1fd6a271fc421/mapping.h
+private enum MGDisplayAnalyzer {
+    private typealias CopyAnswer = @convention(c) (CFString, CFDictionary?) -> Unmanaged<CFTypeRef>?
+    private static let keys: [(String, String)] = [
+        ("MainScreenCanvasSizes", "ybGkijAwLTwevankfVzsDQ"),
+        ("MainScreenStaticInfo", "oBbtJ8x+s1q0OkaiocPuog"),
+        ("main-screen-width", "g7YQ1Djxh4YiKlEeaoGhzg"),
+        ("main-screen-height", "OjzOua0LkOegX7pQdgMksw"),
+        ("main-screen-class", "fdh+s6j3VijuyrK7xLjd7g"),
+        ("main-screen-scale", "SNfDJgQFV2Xj7+WnozcJPw"),
+        ("main-screen-pitch", "0l4wqBtWEAK1tOkeBHkU6Q"),
+        ("main-screen-orientation", "1qDdT/85SS7sxriK0wIbbg"),
+        ("MainDisplayRotation", "IIYjwu1lbAyGz5t0c4ECoA"),
+        ("DeviceClassNumber", "mtrAoWJ3gsq+I90ZnQ0vQw"),
+        ("DeviceClass", MGKey.deviceClass),
+        ("ipad", MGKey.ipadosCacheEx[0]),
+        ("SupportedDeviceFamilies", MGKey.supportedDeviceFamilies),
+        ("DeviceSupportsEnhancedMultitasking", MGKey.stageMgr),
+        ("DeviceSupportsSingleDisplayEnhancedMultitasking", "fbpzGGoBNcvDLt4LlZGnfA"),
+        ("MedusaFloatingLiveAppCapability", "mG0AnH/Vy1veoqoLRAIgTA"),
+        ("MedusaOverlayAppCapability", "UCG5MkVahJxG1YULbbd5Bg"),
+        ("MedusaPinnedAppCapability", "ZYqko/XM5zD3XBfN5RmaXA"),
+        ("MedusaPIPCapability", "nVh/gwNpy7Jv1NOk00CMrw"),
+        ("ArtworkTraits", MGKey.artwork)
+    ]
+
+    private static func load(_ url: URL) throws -> NSDictionary {
+        let data = try Data(contentsOf: url)
+        let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let root = plist as? NSDictionary else {
+            throw NSError(domain: "MGDisplayAnalyzer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid plist root"])
+        }
+        return root
+    }
+
+    private static func describe(_ value: Any?, depth: Int = 0) -> String {
+        guard let value else { return "(absent or unavailable)" }
+        if let data = value as? Data { return "<Data: \(data.count) bytes>" }
+        guard depth < 4 else { return "<nested value>" }
+        if let dict = value as? NSDictionary {
+            let names = dict.allKeys.compactMap { $0 as? String }.sorted()
+            let fields = names.prefix(64).map { key in
+                "\(key): \(describe(dict[key], depth: depth + 1))"
+            }
+            return "{ " + fields.joined(separator: ", ") + (names.count > 64 ? ", …" : "") + " }"
+        }
+        if let array = value as? [Any] {
+            return "[" + array.prefix(64).map { describe($0, depth: depth + 1) }.joined(separator: ", ") + (array.count > 64 ? ", …" : "") + "]"
+        }
+        return String(String(describing: value).prefix(512))
+    }
+
+    private static func equal(_ a: Any?, _ b: Any?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (a as NSObject, b as NSObject): return a.isEqual(b)
+        default: return false
+        }
+    }
+
+    private static func changedKeys(_ a: NSDictionary, _ b: NSDictionary) -> [String] {
+        let names = Set(a.allKeys.compactMap { $0 as? String })
+            .union(b.allKeys.compactMap { $0 as? String })
+        return names.sorted().filter { !equal(a[$0], b[$0]) }
+    }
+
+    private static func appendByteDiff(_ a: Data, _ b: Data, to lines: inout [String]) {
+        let left = Array(a), right = Array(b)
+        let limit = min(left.count, right.count)
+        var ranges: [Range<Int>] = []
+        var start: Int?
+        var count = 0
+        for i in 0..<limit {
+            if left[i] != right[i] {
+                count += 1
+                if start == nil { start = i }
+            } else if let beginning = start {
+                ranges.append(beginning..<i)
+                start = nil
+            }
+        }
+        if let start { ranges.append(start..<limit) }
+        lines.append("Original/current bytes: \(left.count)/\(right.count)")
+        lines.append("Changed overlapping bytes: \(count); contiguous ranges: \(ranges.count)")
+        if left.count != right.count {
+            lines.append("Length difference: \(right.count - left.count) bytes; trailing data not compared.")
+        }
+        for range in ranges.prefix(128) {
+            lines.append(String(format: "Offset 0x%04X–0x%04X (%d–%d), length %d", range.lowerBound, range.upperBound - 1, range.lowerBound, range.upperBound - 1, range.count))
+        }
+        if ranges.count > 128 { lines.append("Additional ranges omitted.") }
+        lines.append("Offsets only; raw bytes not exported. Offsets do not establish field semantics.")
+    }
+
+    static func report() -> String {
+        var lines = ["=== MobileGestalt Display Analyzer ===",
+                     "Read-only. Runtime answers are from this process and may be cached.",
+                     "Missing cache entries are not necessarily false runtime answers."]
+        let original: NSDictionary?
+        let current: NSDictionary?
+        do { original = try load(MGURL.savedGestaltURL) }
+        catch { original = nil; lines.append("Original read failed: \(error.localizedDescription)") }
+        do { current = try load(MGURL.fsGestaltURL) }
+        catch { current = nil; lines.append("Current read failed: \(error.localizedDescription)") }
+        let a = original?["CacheExtra"] as? NSDictionary
+        let b = current?["CacheExtra"] as? NSDictionary
+
+        let handle = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY | RTLD_LOCAL)
+        let query: CopyAnswer?
+        if let handle, let symbol = dlsym(handle, "MGCopyAnswer") {
+            query = unsafeBitCast(symbol, to: CopyAnswer.self)
+        } else {
+            query = nil
+            lines.append("MGCopyAnswer unavailable; disk comparisons still work.")
+        }
+        defer { if let handle { dlclose(handle) } }
+
+        for (name, hashed) in keys {
+            lines.append("")
+            lines.append("[\(name)]")
+            let old = a?[hashed] ?? a?[name]
+            let new = b?[hashed] ?? b?[name]
+            lines.append("  Backup: \(a == nil ? "(cache unavailable)" : describe(old))")
+            lines.append("  Current: \(b == nil ? "(cache unavailable)" : describe(new))")
+            if let query {
+                let answer = query(name as CFString, nil)?.takeRetainedValue()
+                lines.append("  Runtime: \(describe(answer))")
+            } else {
+                lines.append("  Runtime: (symbol unavailable)")
+            }
+        }
+
+        lines.append("")
+        lines.append("=== CacheExtra changes (key names only) ===")
+        if let a, let b {
+            let knownNames = Dictionary(uniqueKeysWithValues: keys.map { ($0.1, $0.0) })
+            let changes = changedKeys(a, b)
+            lines.append("Changed keys: \(changes.count)")
+            for key in changes.prefix(256) {
+                let kind = a[key] == nil ? "added" : (b[key] == nil ? "removed" : "modified")
+                lines.append("\(kind): \(knownNames[key] ?? key)")
+            }
+            if changes.count > 256 { lines.append("Additional keys omitted.") }
+
+            lines.append("")
+            lines.append("=== ArtworkTraits changes ===")
+            let old = a[MGKey.artwork] as? NSDictionary
+            let new = b[MGKey.artwork] as? NSDictionary
+            if let old, let new {
+                let changes = changedKeys(old, new)
+                lines.append("Changed fields: \(changes.count)")
+                for key in changes.prefix(128) {
+                    lines.append("\(key): \(describe(old[key])) -> \(describe(new[key]))")
+                }
+            } else {
+                lines.append("ArtworkTraits missing in one or both caches.")
+            }
+        } else {
+            lines.append("Both readable CacheExtra dictionaries are required.")
+        }
+
+        lines.append("")
+        lines.append("=== CacheData byte differences ===")
+        if let left = original?["CacheData"] as? Data, let right = current?["CacheData"] as? Data {
+            appendByteDiff(left, right, to: &lines)
+        } else {
+            lines.append("Both CacheData blobs are required.")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 @MainActor
 private struct DisplayDiagnosticsPage: View {
     let makeReport: @MainActor () -> String
@@ -603,7 +780,7 @@ private struct DisplayDiagnosticsPage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
         }
-        .navigationTitle("Display Diagnostics")
+        .navigationTitle("Display Analyzer")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { refresh() }
         .toolbar {
