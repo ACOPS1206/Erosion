@@ -194,6 +194,9 @@ struct GestaltView: View {
                     if store.strVal(forKey: MGKey.deviceClass) == "iPhone" || mgOverrideGates {
                         PlainToggle("Enable iPadOS UI", infoType: .warning, infoMessage: MGMsg.ipadOS, isOn: store.mgTrollPadBinding())
                     }
+                    if ogMachineName.hasPrefix("iPhone") || machineName().hasPrefix("iPhone") || mgOverrideGates {
+                        PlainToggle("Allow iPad Apps", infoType: .info, infoMessage: MGMsg.iPadApps, isOn: store.mgIPadAppsBinding())
+                    }
                 } header: {
                     HeaderLabel("iPadOS", symbol: "ipad")
                 }
@@ -390,7 +393,8 @@ struct GestaltView: View {
                     artwork["ArtworkDeviceProductDescription"] = mgDeviceName
                 }
                 cacheExtra[MGKey.prodType] = mgProductType
-                for item in customKeys {
+                // This array-valued key is managed by the dedicated iPad apps toggle.
+                for item in customKeys where item.key != MGKey.supportedDeviceFamilies {
                     if item.isOn {
                         cacheExtra[item.key] = item.value
                     } else {
