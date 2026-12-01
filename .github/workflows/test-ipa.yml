@@ -1,0 +1,55 @@
+name: Test IPA Build
+
+on:
+  push:
+    branches:
+      - test/ipad-apps-ipa
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Show build environment
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcodebuild -list -project Erosion.xcodeproj
+
+      - name: Install ldid
+        run: |
+          if ! command -v ldid >/dev/null; then
+            brew install ldid
+          fi
+
+      - name: Build test IPA with upstream build script
+        run: bash ipabuild.sh --debug
+
+      - name: Verify IPA
+        run: |
+          test -s Erosion.debug.ipa
+          unzip -tq Erosion.debug.ipa
+          unzip -Z1 Erosion.debug.ipa | grep -Fx 'Payload/Erosion.app/Info.plist'
+          unzip -Z1 Erosion.debug.ipa | grep -Fx 'Payload/Erosion.app/Erosion'
+          mv Erosion.debug.ipa Erosion-iPadApps-Test.ipa
+          shasum -a 256 Erosion-iPadApps-Test.ipa > Erosion-iPadApps-Test.ipa.sha256
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Erosion-iPadApps-Test
+          path: |
+            Erosion-iPadApps-Test.ipa
+            Erosion-iPadApps-Test.ipa.sha256
+          if-no-files-found: error
+          retention-days: 7
